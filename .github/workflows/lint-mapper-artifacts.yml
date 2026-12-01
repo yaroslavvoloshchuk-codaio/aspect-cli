@@ -1,0 +1,74 @@
+name: Lint mapper CLI artifacts
+
+on:
+  push:
+    branches:
+      - codex/shared-lint-path-mapper-5213ade2
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-mapper-cli-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux_x86_64_musl
+            target: //crates/aspect-cli:aspect-cli-linux_x86_64_musl_bin
+          - platform: linux_aarch64_musl
+            target: //crates/aspect-cli:aspect-cli-linux_aarch64_musl_bin
+          - platform: macos_x86_64
+            target: //crates/aspect-cli:aspect-cli-macos_x86_64_bin
+          - platform: macos_aarch64
+            target: //crates/aspect-cli:aspect-cli-macos_aarch64_bin
+    env:
+      ASPECT_WRAPPER_SKIP: "1"
+      SOURCE_SHA: 5213ade2fb4c33e9fb791b4bde693095dcca8df7
+    steps:
+      - name: Checkout the mapper source commit
+        uses: actions/checkout@v6
+        with:
+          ref: 5213ade2fb4c33e9fb791b4bde693095dcca8df7
+          fetch-depth: 0
+
+      - name: Set up Bazel
+        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
+        with:
+          bazelrc-generate: false
+          repository-cache: lint-mapper-cli-5213ade2
+
+      - name: Verify source revision
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - name: Build one official release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: >-
+          bazel build --config=release --config=ci
+          --remote_download_outputs=toplevel --jobs=2 "$TARGET"
+
+      - name: Checksum release binary
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/aspect-cli-$PLATFORM"
+          cp "bazel-bin/crates/aspect-cli/aspect-cli-$PLATFORM" \
+            "$RUNNER_TEMP/aspect-cli-$PLATFORM/aspect-cli-$PLATFORM"
+          cd "$RUNNER_TEMP/aspect-cli-$PLATFORM"
+          sha256sum "aspect-cli-$PLATFORM" > SHA256SUMS
+
+      - name: Upload candidate artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: aspect-cli-${{ matrix.platform }}
+          path: ${{ runner.temp }}/aspect-cli-${{ matrix.platform }}/
+          if-no-files-found: error
+          retention-days: 1

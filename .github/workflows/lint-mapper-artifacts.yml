@@ -21,14 +21,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux_x86_64_musl
-            target: //crates/aspect-cli:aspect-cli-linux_x86_64_musl_bin
-          - platform: linux_aarch64_musl
-            target: //crates/aspect-cli:aspect-cli-linux_aarch64_musl_bin
-          - platform: macos_x86_64
-            target: //crates/aspect-cli:aspect-cli-macos_x86_64_bin
-          - platform: macos_aarch64
-            target: //crates/aspect-cli:aspect-cli-macos_aarch64_bin
+          - platform: x86_64-unknown-linux-musl
+            target: //crates/aspect-cli:aspect-cli-x86_64-unknown-linux-musl_bin
+          - platform: aarch64-unknown-linux-musl
+            target: //crates/aspect-cli:aspect-cli-aarch64-unknown-linux-musl_bin
+          - platform: x86_64-apple-darwin
+            target: //crates/aspect-cli:aspect-cli-x86_64-apple-darwin_bin
+          - platform: aarch64-apple-darwin
+            target: //crates/aspect-cli:aspect-cli-aarch64-apple-darwin_bin
     env:
       ASPECT_WRAPPER_SKIP: "1"
       SOURCE_SHA: 5213ade2fb4c33e9fb791b4bde693095dcca8df7

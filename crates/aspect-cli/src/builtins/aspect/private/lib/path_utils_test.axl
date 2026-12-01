@@ -143,6 +143,132 @@ def _test_git_root_under_cwd_empty_files(_ctx):
         [],
     )
 
+def _test_repository_path_mapping(_ctx):
+    roots = path_utils.parse_repo_roots(["coda+=apps/docs", "root+="])
+    _eq(
+        "canonical repo path maps to its checkout directory",
+        path_utils.map_repository_path("external/coda+/check.sh", roots),
+        {"path": "apps/docs/check.sh", "safe": True},
+    )
+    _eq(
+        "bare report path uses its canonical owner",
+        path_utils.map_repository_path("check.sh", roots, "coda+"),
+        {"path": "apps/docs/check.sh", "safe": True},
+    )
+    _eq(
+        "unknown canonical owner stays qualified",
+        path_utils.map_repository_path("check.sh", roots, "unknown+"),
+        {"path": "external/unknown+/check.sh", "safe": False},
+    )
+    _eq(
+        "main repo external package path keeps its identity",
+        path_utils.map_repository_path("external/vendor/check.sh", roots),
+        {"path": "external/vendor/check.sh", "safe": True},
+    )
+    _eq(
+        "external package in a mapped repo stays inside that repo",
+        path_utils.map_repository_path("external/vendor/check.sh", roots, "coda+"),
+        {"path": "apps/docs/external/vendor/check.sh", "safe": True},
+    )
+    _eq(
+        "unknown canonical prefix stays qualified and unsafe",
+        path_utils.map_repository_path("external/other+/check.sh", roots, "coda+"),
+        {"path": "external/other+/check.sh", "safe": False},
+    )
+    _eq(
+        "main package path does not infer a canonical owner",
+        path_utils.repository_for_logical_path("bazel-out/cfg/bin/external/vendor/report", roots),
+        "",
+    )
+    _eq(
+        "Bzlmod output path identifies its canonical owner",
+        path_utils.repository_for_logical_path("bazel-out/cfg/bin/external/coda+/report", roots),
+        "coda+",
+    )
+    _eq(
+        "unknown Bzlmod output path still identifies its canonical owner",
+        path_utils.repository_for_logical_path("external/other+/report", roots),
+        "other+",
+    )
+    _eq(
+        "an external segment below a package is not a repo owner",
+        path_utils.repository_for_logical_path("bazel-out/cfg/bin/pkg/external/vendor/report", roots),
+        "",
+    )
+
+def _test_sarif_path_mapping(_ctx):
+    roots = path_utils.parse_repo_roots(["coda+=apps/docs"])
+    sarif = {
+        "runs": [{
+            "artifacts": [{"location": {"uri": "check.sh"}}],
+            "results": [{
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": "check.sh"}}}],
+                "relatedLocations": [{"physicalLocation": {"artifactLocation": {"uri": "helper.sh"}}}],
+                "fixes": [{"artifactChanges": [{"artifactLocation": {"uri": "fix.sh"}}]}],
+                "codeFlows": [{"threadFlows": [{"locations": [{"location": {"physicalLocation": {"artifactLocation": {"uri": "flow.sh"}}}}]}]}],
+            }],
+        }],
+    }
+    _eq("SARIF paths change", path_utils.normalize_sarif_paths(sarif, roots, "coda+"), True)
+    result = sarif["runs"][0]["results"][0]
+    _eq("run artifact path maps", sarif["runs"][0]["artifacts"][0]["location"]["uri"], "apps/docs/check.sh")
+    _eq("diagnostic path maps", result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "apps/docs/check.sh")
+    _eq("related location path maps", result["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"], "apps/docs/helper.sh")
+    _eq("fix path maps", result["fixes"][0]["artifactChanges"][0]["artifactLocation"]["uri"], "apps/docs/fix.sh")
+    _eq("code-flow path maps", result["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"]["physicalLocation"]["artifactLocation"]["uri"], "apps/docs/flow.sh")
+
+    unknown = {"runs": [{"results": [{"locations": [{"physicalLocation": {"artifactLocation": {"uri": "check.sh"}}}]}]}]}
+    path_utils.normalize_sarif_paths(unknown, roots, "unknown+")
+    _eq(
+        "unknown external diagnostic cannot match a main repo file",
+        unknown["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "external/unknown+/check.sh",
+    )
+
+def _test_patch_path_mapping(_ctx):
+    roots = path_utils.parse_repo_roots(["coda+=apps/docs"])
+    patch = (
+        "diff --git a/external/coda+/check.sh b/external/coda+/check.sh\n" +
+        "index 123..456 100644\n" +
+        "--- a/external/coda+/check.sh\n" +
+        "+++ b/external/coda+/check.sh\n" +
+        "@@ -1 +1 @@\n" +
+        "--- old\n" +
+        "+++ new\n" +
+        "diff --git a/external/coda+/new.sh b/external/coda+/new.sh\n" +
+        "new file mode 100644\n" +
+        "--- /dev/null\n" +
+        "+++ b/external/coda+/new.sh\n" +
+        "@@ -0,0 +1 @@\n" +
+        "+new file\n"
+    )
+    want = (
+        "diff --git a/apps/docs/check.sh b/apps/docs/check.sh\n" +
+        "index 123..456 100644\n" +
+        "--- a/apps/docs/check.sh\n" +
+        "+++ b/apps/docs/check.sh\n" +
+        "@@ -1 +1 @@\n" +
+        "--- old\n" +
+        "+++ new\n" +
+        "diff --git a/apps/docs/new.sh b/apps/docs/new.sh\n" +
+        "new file mode 100644\n" +
+        "--- /dev/null\n" +
+        "+++ b/apps/docs/new.sh\n" +
+        "@@ -0,0 +1 @@\n" +
+        "+new file\n"
+    )
+    result = path_utils.normalize_patch_paths(patch, roots, "coda+")
+    _eq("multi-file patch paths are safe", result["safe"], True)
+    _eq("multi-file patch paths change", result["changed"], True)
+    _eq("patch headers map and hunk bytes stay unchanged", result["content"], want)
+
+    unknown = path_utils.normalize_patch_paths(
+        "--- a/check.sh\n+++ b/check.sh\n@@ -1 +1 @@\n-old\n+new\n",
+        roots,
+        "unknown+",
+    )
+    _eq("unknown external patch is unsafe", unknown["safe"], False)
+
 _UNIT_TESTS = [
     _test_normpath,
     _test_path_utilities,
@@ -161,6 +287,9 @@ _UNIT_TESTS = [
     _test_git_root_under_cwd_nested,
     _test_git_root_string_prefix_of_cwd_dir_not_child,
     _test_git_root_under_cwd_empty_files,
+    _test_repository_path_mapping,
+    _test_sarif_path_mapping,
+    _test_patch_path_mapping,
 ]
 
 def _test_impl(ctx):

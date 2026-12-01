@@ -121,9 +121,306 @@ def normalize_files_for_cwd(cwd, git_root, files):
         return [rel_git + "/" + f for f in files]
     return files
 
+def _safe_relative_path(path):
+    """True when `path` is relative and has no empty, `.` or `..` segments."""
+    if not path:
+        return False
+    path = _normalize_separators(path)
+    if _is_absolute(path):
+        return False
+    for segment in path.split("/"):
+        if segment in ("", ".", ".."):
+            return False
+    return True
+
+def parse_repo_roots(values):
+    """Parse repeated `canonical-repo=checkout-relative-directory` values.
+
+    An empty directory maps the canonical repository to the checkout root.
+    """
+    roots = {}
+    for value in values or []:
+        if type(value) != "string":
+            fail("--repo-root entries must be strings")
+        separator = value.find("=")
+        if separator <= 0:
+            fail("--repo-root expects <canonical-repo>=<checkout-relative-directory>")
+        repo = value[:separator]
+        checkout = _normalize_separators(value[separator + 1:])
+        if "/" in repo or "\\" in repo or repo in (".", ".."):
+            fail("--repo-root canonical repository must be one path segment: %r" % repo)
+        if checkout and not _safe_relative_path(checkout):
+            fail("--repo-root checkout directory must be a safe relative path: %r" % checkout)
+        if repo in roots:
+            fail("--repo-root was provided more than once for %r" % repo)
+        roots[repo] = checkout
+    return roots
+
+def logical_file_path(path_prefix, file_name):
+    """Build the stable logical identity for a BES file from its path prefix and name."""
+    parts = []
+    for part in path_prefix or []:
+        normalized = _normalize_separators(part).strip("/")
+        if normalized:
+            parts.append(normalized)
+    if file_name:
+        normalized = _normalize_separators(file_name).lstrip("/")
+        if normalized:
+            parts.append(normalized)
+    return "/".join(parts)
+
+def repository_for_logical_path(path, roots = {}):
+    """Return a configured or Bzlmod-canonical external owner, or empty for the main repo."""
+    parts = _normalize_separators(path).split("/")
+    index = 0
+    if len(parts) >= 4 and parts[0] == "bazel-out" and parts[2] == "bin":
+        index = 3
+    elif len(parts) >= 2 and parts[0] == "bazel-bin":
+        index = 1
+    if len(parts) > index + 1 and parts[index] == "external" and parts[index + 1]:
+        repo = parts[index + 1]
+        if repo in roots or "+" in repo:
+            return repo
+    return ""
+
+def map_repository_path(path, roots, artifact_repo = ""):
+    """Map an external source path into this checkout when its repo is known.
+
+    `artifact_repo` supplies the owner for a report or patch whose path is
+    relative to the repository that produced it. Unknown external repositories
+    stay qualified and are unsafe as patch targets.
+    """
+    result = {"path": path, "safe": True}
+    if not roots or type(path) != "string" or not path:
+        return result
+
+    normalized = _normalize_separators(path)
+    if not _safe_relative_path(normalized):
+        result["safe"] = False
+        return result
+
+    repo = ""
+    relative = ""
+    if normalized.startswith("external/"):
+        parts = normalized.split("/")
+        if len(parts) < 3:
+            result["safe"] = False
+            return result
+        source_repo = parts[1]
+        if source_repo in roots:
+            repo = source_repo
+            relative = "/".join(parts[2:])
+        elif "+" in source_repo:
+            # A canonical external prefix is never a path inside the report's
+            # repository. Keep it qualified and reject patch application.
+            result["safe"] = False
+            return result
+        elif artifact_repo:
+            # Names such as `external/vendor/...` can be ordinary packages in
+            # the report's repository. Only configured or canonical names
+            # identify an external repository.
+            repo = artifact_repo
+            relative = normalized
+        else:
+            return result
+    elif artifact_repo:
+        repo = artifact_repo
+        relative = normalized
+    else:
+        return result
+
+    if not _safe_relative_path(relative):
+        result["safe"] = False
+        return result
+    if repo not in roots:
+        if not artifact_repo:
+            return result
+        if artifact_repo and not normalized.startswith("external/"):
+            result["path"] = "external/" + repo + "/" + relative
+        result["safe"] = False
+        return result
+
+    checkout = roots[repo]
+    mapped = checkout + "/" + relative if checkout else relative
+    if not _safe_relative_path(mapped):
+        result["safe"] = False
+        return result
+    result["path"] = mapped
+    return result
+
+def _normalize_artifact(artifact, roots, artifact_repo, state):
+    if type(artifact) != "dict":
+        return
+    uri = artifact.get("uri")
+    if type(uri) != "string":
+        return
+    result = map_repository_path(uri, roots, artifact_repo)
+    if result["path"] != uri:
+        artifact["uri"] = result["path"]
+        state["changed"] = True
+
+def _normalize_location(location, roots, artifact_repo, state):
+    if type(location) != "dict":
+        return
+    physical = location.get("physicalLocation", {})
+    if type(physical) == "dict":
+        _normalize_artifact(physical.get("artifactLocation", {}), roots, artifact_repo, state)
+
+def normalize_sarif_paths(sarif, roots, artifact_repo = ""):
+    """Normalize SARIF artifact locations in-place; return whether any path changed."""
+    if not roots:
+        return False
+    state = {"changed": False}
+    for run in sarif.get("runs", []):
+        for artifact in run.get("artifacts", []):
+            _normalize_artifact(artifact.get("location", {}), roots, artifact_repo, state)
+        for result in run.get("results", []):
+            for location in result.get("locations", []):
+                _normalize_location(location, roots, artifact_repo, state)
+            for location in result.get("relatedLocations", []):
+                _normalize_location(location, roots, artifact_repo, state)
+            for fix in result.get("fixes", []):
+                for change in fix.get("artifactChanges", []):
+                    _normalize_artifact(change.get("artifactLocation", {}), roots, artifact_repo, state)
+            for flow in result.get("codeFlows", []):
+                for thread in flow.get("threadFlows", []):
+                    for location in thread.get("locations", []):
+                        _normalize_location(location.get("location", {}), roots, artifact_repo, state)
+    return state["changed"]
+
+def _mapped_patch_path(path, roots, artifact_repo):
+    prefix = ""
+    if path.startswith("a/") or path.startswith("b/"):
+        prefix = path[:2]
+        path = path[2:]
+    if path == "/dev/null":
+        return {"path": prefix + path, "changed": False, "safe": True}
+    result = map_repository_path(path, roots, artifact_repo)
+    return {
+        "path": prefix + result["path"],
+        "changed": result["path"] != path,
+        "safe": result["safe"],
+    }
+
+def _map_patch_header_line(line, marker, roots, artifact_repo):
+    rest = line[len(marker):]
+    tab = rest.find("\t")
+    suffix = ""
+    if tab >= 0:
+        suffix = rest[tab:]
+        rest = rest[:tab]
+    mapped = _mapped_patch_path(rest, roots, artifact_repo)
+    return {
+        "line": marker + mapped["path"] + suffix,
+        "changed": mapped["changed"],
+        "safe": mapped["safe"],
+    }
+
+def _patch_hunk_counts(line):
+    old_spec = ""
+    new_spec = ""
+    for part in line.split(" "):
+        if part.startswith("-") and not part.startswith("---"):
+            old_spec = part[1:]
+        elif part.startswith("+") and not part.startswith("+++"):
+            new_spec = part[1:]
+    if not old_spec or not new_spec:
+        return None
+    old_comma = old_spec.find(",")
+    new_comma = new_spec.find(",")
+    old_count = old_spec[old_comma + 1:] if old_comma >= 0 else "1"
+    new_count = new_spec[new_comma + 1:] if new_comma >= 0 else "1"
+    if not old_count.isdigit() or not new_count.isdigit():
+        return None
+    return {"old": int(old_count), "new": int(new_count)}
+
+def _map_git_header(line, roots, artifact_repo):
+    if '"' in line:
+        return {"line": line, "changed": False, "safe": False}
+    marker = "diff --git a/"
+    separator = line.find(" b/", len(marker))
+    if not line.startswith(marker) or separator < 0:
+        return {"line": line, "changed": False, "safe": False}
+    old_path = line[len("diff --git "):separator]
+    new_path = line[separator + 1:]
+    old_result = _mapped_patch_path(old_path, roots, artifact_repo)
+    new_result = _mapped_patch_path(new_path, roots, artifact_repo)
+    return {
+        "line": "diff --git " + old_result["path"] + " " + new_result["path"],
+        "changed": old_result["changed"] or new_result["changed"],
+        "safe": old_result["safe"] and new_result["safe"],
+    }
+
+def normalize_patch_paths(content, roots, artifact_repo = ""):
+    """Rewrite mapped diff paths without changing hunk lines or the source patch."""
+    if not roots:
+        return {"content": content, "changed": False, "safe": True}
+
+    lines = content.split("\n")
+    changed = False
+    in_hunk = False
+    old_remaining = 0
+    new_remaining = 0
+    for index in range(len(lines)):
+        line = lines[index]
+        if line.startswith("diff --git "):
+            in_hunk = False
+            mapped = _map_git_header(line, roots, artifact_repo)
+            if not mapped["safe"]:
+                return {"content": content, "changed": False, "safe": False}
+            lines[index] = mapped["line"]
+            changed = changed or mapped["changed"]
+            continue
+        if line.startswith("@@"):
+            counts = _patch_hunk_counts(line)
+            if counts == None:
+                return {"content": content, "changed": False, "safe": False}
+            in_hunk = True
+            old_remaining = counts["old"]
+            new_remaining = counts["new"]
+            if old_remaining == 0 and new_remaining == 0:
+                in_hunk = False
+            continue
+        if in_hunk:
+            if line.startswith(" "):
+                old_remaining -= 1
+                new_remaining -= 1
+            elif line.startswith("-"):
+                old_remaining -= 1
+            elif line.startswith("+"):
+                new_remaining -= 1
+            if old_remaining <= 0 and new_remaining <= 0:
+                in_hunk = False
+            continue
+
+        mapped = None
+        if line.startswith("--- "):
+            mapped = _map_patch_header_line(line, "--- ", roots, artifact_repo)
+        elif line.startswith("+++ "):
+            mapped = _map_patch_header_line(line, "+++ ", roots, artifact_repo)
+        else:
+            for marker in ("rename from ", "rename to ", "copy from ", "copy to "):
+                if line.startswith(marker):
+                    mapped = _map_patch_header_line(line, marker, roots, artifact_repo)
+                    break
+        if mapped:
+            if not mapped["safe"]:
+                return {"content": content, "changed": False, "safe": False}
+            lines[index] = mapped["line"]
+            changed = changed or mapped["changed"]
+
+    return {"content": "\n".join(lines), "changed": changed, "safe": True}
+
 path_utils = namespace(
     glob_matches = _glob_matches,
     is_absolute = _is_absolute,
     normalize_separators = _normalize_separators,
     parents = _parents,
+    safe_relative_path = _safe_relative_path,
+    map_repository_path = map_repository_path,
+    normalize_patch_paths = normalize_patch_paths,
+    normalize_sarif_paths = normalize_sarif_paths,
+    parse_repo_roots = parse_repo_roots,
+    logical_file_path = logical_file_path,
+    repository_for_logical_path = repository_for_logical_path,
 )

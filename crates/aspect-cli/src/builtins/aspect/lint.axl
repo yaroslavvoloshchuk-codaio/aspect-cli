@@ -33,6 +33,7 @@ load("./private/lib/github.axl", "detect_changed_files", "detect_ci_base_ref", "
 load("./private/lib/health_check.axl", "HealthCheckTrait")
 load("./private/lib/lifecycle.axl", "phases")
 load("./private/lib/lint_results.axl", "detect_lint_tool", lint_accumulate = "accumulate", lint_conclusion = "conclusion", lint_init_data = "init_data")
+load("./private/lib/path_utils.axl", "path_utils")
 load("./private/lib/repro_commands.axl", "build_aspect_command", "explicit_flags", "flavor_allows", "print_repro_and_fix", "repro_flavor_args", "repro_prefix", "task_cli_path")
 load("./private/lib/sarif.axl", "get_sarif_summary", "parse_sarif", "sarif_diagnostics")
 load("./private/lib/tar.axl", "tar_create")
@@ -160,21 +161,22 @@ def _filter_patches_by_strategy(ctx, patches, strategy, changed_files):
     if not patches:
         return []
     kept = []
-    for patch_path in patches:
+    for patch in patches:
+        patch_path = patch["path"]
         content = _read_lint_file(ctx, patch_path)
         if content == None:
             warn(ctx.std, "Failed to read lint patch (skipping): %s" % patch_path)
             continue
         hunks = parse_patch_hunks(content)
         if not hunks:
-            kept.append(patch_path)
+            kept.append(patch)
             continue
         synthetic = []
         for h in hunks:
             for ln in range(h["start_line"], h["end_line"] + 1):
                 synthetic.append({"file": h["file"], "line": ln})
         if strategy.filter(synthetic, changed_files):
-            kept.append(patch_path)
+            kept.append(patch)
     return kept
 
 def _filter_suggestions_by_strategy(suggestions, strategy, changed_files):
@@ -435,28 +437,7 @@ def _upload_patches_artifact(ctx, patches):
     # bazel-out/bazel-bin prefix so entries read as `examples/lint/hello...patch`.
     lines = ["#mtree"]
     for patch in patches:
-        idx = patch.find("/bazel-out/")
-        if idx < 0:
-            idx = patch.find("/bazel-bin/")
-        if idx >= 0:
-            tail = patch[idx + 1:]
-            for prefix in ("bazel-out/", "bazel-bin/"):
-                if tail.startswith(prefix):
-                    rest = tail[len(prefix):]
-
-                    # bazel-out/<config>/bin/... — drop two segments; bazel-bin/ is repo-relative.
-                    if prefix == "bazel-out/":
-                        slash1 = rest.find("/")
-                        if slash1 >= 0:
-                            rest = rest[slash1 + 1:]
-                            if rest.startswith("bin/"):
-                                rest = rest[4:]
-                    tail = rest
-                    break
-            archive_entry = tail
-        else:
-            archive_entry = patch.rsplit("/", 1)[-1]
-        lines.append("./" + archive_entry + " type=file contents=" + patch)
+        lines.append("./" + patch["archive_entry"] + " type=file contents=" + patch["path"])
     mtree = "\n".join(lines) + "\n"
 
     if not tar_create(ctx, archive_path, mtree):
@@ -470,6 +451,27 @@ def _upload_patches_artifact(ctx, patches):
 
 # Lint task owns its mapping from `data` to lifecycle status (running | warning |
 # failing | passed | failed | aborted) and the PR-comment Result-cell string.
+
+def _write_mapped_file(ctx, extension, content):
+    """Write a normalized report or patch to a unique task-temporary path."""
+    tmpdir = ctx.std.env.var("ASPECT_WORKFLOWS_RUNNER_JOB_TMPDIR") or ctx.std.env.temp_dir()
+    output_dir = ctx.std.fs.mkdtemp(prefix = "aspect-lint-mapped-", parent = tmpdir)
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(output_dir) if ctx.std.fs.exists(output_dir) else None)
+    output_path = output_dir + "/normalized" + extension
+    ctx.std.fs.write(output_path, content)
+    return output_path
+
+def _patch_archive_entry(logical_path, fallback_name, index):
+    """Return the safe repo-relative archive name for a patch from its BES identity."""
+    parts = logical_path.split("/")
+    path = logical_path
+    if len(parts) >= 4 and parts[0] == "bazel-out" and parts[2] == "bin":
+        path = "/".join(parts[3:])
+    elif len(parts) >= 2 and parts[0] == "bazel-bin":
+        path = "/".join(parts[1:])
+    if path and path_utils.safe_relative_path(path):
+        return path
+    return "patches/%d/%s" % (index, fallback_name.rsplit("/", 1)[-1])
 
 def _pick_status(data, had_failure, terminal):
     """Decide lifecycle status from accumulated data.
@@ -595,7 +597,7 @@ def _probe_timeout_ms(ctx, pass_deadline_ms):
         return 0
     return min(remaining, _LINT_FILE_PROBE_TIMEOUT_MS)
 
-def _try_process_lint_file(ctx, file, filepath, data, strategy, changed_files, lint_trait, github_output, patches, probe_timeout_ms):
+def _try_process_lint_file(ctx, file, filepath, data, strategy, changed_files, lint_trait, github_output, patches, repo_roots, probe_timeout_ms):
     """Read and process one BES lint output file.
 
     Returns None when the file's contents can't be read yet (see
@@ -633,9 +635,15 @@ def _try_process_lint_file(ctx, file, filepath, data, strategy, changed_files, l
                 # findings silently.
                 warn(ctx.std, "Ignoring unparseable SARIF report: %s" % filepath)
                 return {"interesting": False, "linter_exit_code": 0, "failed_tool": ""}
+            hook_filepath = filepath
+            if repo_roots:
+                logical_path = path_utils.logical_file_path(file.path_prefix, file.name)
+                artifact_repo = path_utils.repository_for_logical_path(logical_path, repo_roots)
+                if path_utils.normalize_sarif_paths(sarif, repo_roots, artifact_repo) and lint_trait.lint_report:
+                    hook_filepath = _write_mapped_file(ctx, ".sarif", json.encode(sarif))
             lint_accumulate(data, strategy.filter(sarif_diagnostics(sarif), changed_files))
             for hook in lint_trait.lint_report:
-                hook(ctx, filepath)
+                hook(ctx, hook_filepath)
             return {"interesting": True, "linter_exit_code": 0, "failed_tool": ""}
         ctx.std.io.stdout.write(report)
         if github_output:
@@ -643,14 +651,27 @@ def _try_process_lint_file(ctx, file, filepath, data, strategy, changed_files, l
         return {"interesting": False, "linter_exit_code": 0, "failed_tool": ""}
 
     if file.name.endswith(".patch"):
-        # Readability gate (content discarded): requeues until the blob is
-        # whole, since lint_patch hooks buffer the path and re-read it later
-        # with a plain read_to_string that has no completeness check.
-        if _read_lint_file(ctx, filepath, probe_timeout_ms, expected_len) == None:
+        # Readability gate: hooks and patch application read the file after the
+        # BES event, so wait until its full declared content is available.
+        content = _read_lint_file(ctx, filepath, probe_timeout_ms, expected_len)
+        if content == None:
             return None
-        patches.append(filepath)
+        hook_filepath = filepath
+        logical_path = path_utils.logical_file_path(file.path_prefix, file.name)
+        if repo_roots:
+            artifact_repo = path_utils.repository_for_logical_path(logical_path, repo_roots)
+            normalized = path_utils.normalize_patch_paths(content, repo_roots, artifact_repo)
+            if not normalized["safe"]:
+                warn(ctx.std, "Skipping lint patch with an unmapped or unsafe path: %s" % logical_path)
+                return {"interesting": False, "linter_exit_code": 0, "failed_tool": ""}
+            if normalized["changed"]:
+                hook_filepath = _write_mapped_file(ctx, ".patch", normalized["content"])
+        patches.append({
+            "path": hook_filepath,
+            "archive_entry": _patch_archive_entry(logical_path, file.name, len(patches)),
+        })
         for hook in lint_trait.lint_patch:
-            hook(ctx, filepath, file.name)
+            hook(ctx, hook_filepath, file.name)
         return {"interesting": False, "linter_exit_code": 0, "failed_tool": ""}
 
     if file.name.endswith(".exit_code"):
@@ -678,7 +699,7 @@ def _record_lint_result(result, failed_linters):
         failed_linters[result["failed_tool"]] = True
     return (result["interesting"], result["linter_exit_code"] != 0)
 
-def _drain_pending_files(ctx, bb_root, pending, pending_meta, data, strategy, changed_files, lint_trait, github_output, patches, failed_linters, pass_deadline_ms):
+def _drain_pending_files(ctx, bb_root, pending, pending_meta, data, strategy, changed_files, lint_trait, github_output, patches, repo_roots, failed_linters, pass_deadline_ms):
     """One pass over pending files → (still_pending, was_interesting, exit_nonzero).
     still_pending holds files whose remote download hasn't landed or whose
     contents couldn't be read yet. `pass_deadline_ms` caps this pass's total
@@ -695,7 +716,7 @@ def _drain_pending_files(ctx, bb_root, pending, pending_meta, data, strategy, ch
     now = now_ms(ctx)
     for pfile in pending:
         pfilepath = local_output_path(pfile, bb_root)
-        result = _try_process_lint_file(ctx, pfile, pfilepath, data, strategy, changed_files, lint_trait, github_output, patches, _probe_timeout_ms(ctx, pass_deadline_ms))
+        result = _try_process_lint_file(ctx, pfile, pfilepath, data, strategy, changed_files, lint_trait, github_output, patches, repo_roots, _probe_timeout_ms(ctx, pass_deadline_ms))
         if result == None:
             meta = pending_meta.setdefault(pfilepath, {"first_ms": now, "warned": False})
             if not meta["warned"] and now - meta["first_ms"] >= _PENDING_READ_WARN_MS:
@@ -726,6 +747,7 @@ def _impl(ctx: TaskContext) -> int | TaskConclusion:
     lint_trait = ctx.traits[LintTrait]
     bazel_trait = ctx.traits[BazelTrait]
     strategy = _STRATEGIES[ctx.args.strategy]
+    repo_roots = path_utils.parse_repo_roots(ctx.args.repo_roots)
 
     # Validate up front so a typo doesn't fail after the build has run.
     validate_findings_destination(lint_trait.findings_destination)
@@ -911,6 +933,7 @@ def _impl(ctx: TaskContext) -> int | TaskConclusion:
             lint_trait,
             github_output,
             patches,
+            repo_roots,
             failed_linters,
             pass_deadline_ms,
         )
@@ -939,7 +962,7 @@ def _impl(ctx: TaskContext) -> int | TaskConclusion:
                         if not filepath:
                             skipped_remote_files += 1
                             continue
-                        result = _try_process_lint_file(ctx, file, filepath, data, strategy, changed_files, lint_trait, github_output, patches, _probe_timeout_ms(ctx, pass_deadline_ms))
+                        result = _try_process_lint_file(ctx, file, filepath, data, strategy, changed_files, lint_trait, github_output, patches, repo_roots, _probe_timeout_ms(ctx, pass_deadline_ms))
                         if result == None:
                             pending_files.append(file)
                         else:
@@ -989,6 +1012,7 @@ def _impl(ctx: TaskContext) -> int | TaskConclusion:
                 lint_trait,
                 github_output,
                 patches,
+                repo_roots,
                 failed_linters,
                 now_ms(ctx) + _PASS_READ_BUDGET_MS,
             )
@@ -1050,7 +1074,8 @@ def _impl(ctx: TaskContext) -> int | TaskConclusion:
             phase = phases.Phase(name = "apply", description = "Apply auto-fix patches", emoji = "📦"),
         )
         for patch in scoped_patches:
-            ctx.std.process.command("patch").arg("-p1").arg("--input=" + patch) \
+            patch_path = patch["path"]
+            ctx.std.process.command("patch").arg("-p1").arg("--input=" + patch_path) \
                 .current_dir(ctx.std.env.current_dir()).spawn().wait()
 
     # 10. Strategy filter → relevant diagnostics for reporting + exit code.
@@ -1230,6 +1255,11 @@ lint = task(
                 "on linter-process failure. 'soft': surfaces diagnostics " +
                 "without ever failing."
             ),
+        ),
+        "repo_roots": args.string_list(
+            long = "repo-root",
+            default = [],
+            description = "Map a canonical external repository to a directory in this checkout. Repeat as <repo>=<directory>, for example --repo-root=coda+=apps/docs.",
         ),
         "base_ref": args.string(
             default = "",

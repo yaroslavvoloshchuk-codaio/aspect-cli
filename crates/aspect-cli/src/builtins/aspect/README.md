@@ -281,7 +281,61 @@ Run `aspect dev test-delivery-scheduler` for the unit tests.
 
 [`worktree.axl`](worktree.axl) · a pool of checkouts, each leased to the agent session that works in it. `aspect worktree --help` lists its commands.
 
-The `WorktreePool` feature sizes the pool: `--worktree-pool:max-slots` (default 8, advisory), `--worktree-pool:abandoned-grace-hours` (default 24, how long a stopped session's slot is kept for it), `--worktree-pool:max-idle-days` (default 30, how long a free slot may go unused before `add` or `prune` deletes it), and `--worktree-pool:reuse-checkout` (default false, keep clean Git checkouts in free slots), or `ctx.features[WorktreePool].args.*` in `config.axl`. `reuse_checkout` skips parked checkouts that contain ignored files, except Bazel outputs. `add` refuses an idle limit below 1. `aspect worktree prune --worktree-pool:max-idle-days=7` prunes deeper once. `aspect feature worktree-pool` describes all four options.
+The `WorktreePool` feature sizes the pool: `--worktree-pool:max-slots` (default 8, advisory), `--worktree-pool:abandoned-grace-hours` (default 24, how long a stopped session's slot is kept for it), `--worktree-pool:max-idle-days` (default 30, how long a free slot may go unused before `add` or `prune` deletes it), and `--worktree-pool:reuse-checkout` (default false, keep clean Git checkouts in free slots), or `ctx.features[WorktreePool].args.*` in `config.axl`. `reuse_checkout` skips parked checkouts with ignored files, except Bazel outputs and exact ignored paths from the matching backend. `add` refuses an idle limit below 1. `aspect worktree prune --worktree-pool:max-idle-days=7` prunes deeper once. `aspect feature worktree-pool` describes all four options.
+
+`Worktrees.checkout_backend` can create and remove checkouts with another tool. Its `create(ctx, pool, path, ref)` callback must create a detached linked Git checkout. Its `remove(ctx, pool, path)` callback must remove that checkout from its owner clone. `ignored_paths` lists exact Git-ignored status paths that the backend owns and can keep between leases. Add a path only when its data is safe to keep. Aspect checks the Git registration and path before and after each callback. If a removal callback returns while either remains, Aspect keeps the slot. Callback commands must not write to stdout, which carries `--output=json` and `--output=path`.
+
+If the registry has no backend name for a linked checkout, Aspect does not guess which tool can remove it. Remove it with its owner tool. After the path and Git registration are gone, Aspect can use the slot again.
+
+Set `CHECKOUT_BACKEND` to `"clove"` or `"twig"`. Copy this block into `.aspect/config.axl`. Run `clove init` first when you use Clove. Clove creates ignored files in its mount. Keep only exact paths that are safe to retain. Stop processes that use the mount before you remove it. Clove can delay removal while a mount is in use.
+
+```python
+load("@aspect//feature/worktree_pool.axl", "WorktreePool")
+load("@aspect//traits.axl", "WorktreeBackend", "Worktrees")
+
+CHECKOUT_BACKEND = "clove"
+
+def _repo(pool):
+    return pool["git_common_dir"].removesuffix("/.git")
+
+def _run(ctx, pool, tool, args, operation):
+    status = ctx.std.process.command(tool).args(args).current_dir(_repo(pool)).stdout("null").spawn().wait()
+    if not status.success:
+        fail(operation + " failed with exit code " + str(status.code))
+
+def _clove_create(ctx, pool, path, ref):
+    _run(ctx, pool, "clove", [
+        "new", "--name", path.rpartition("/")[2], "--detach", "--base", ref,
+        "--path", path, "--no-setup", "--no-fetch",
+    ], "clove new")
+
+def _clove_remove(ctx, pool, path):
+    _run(ctx, pool, "clove", ["rm", "--keep-branch", "--purge", "--no-teardown", path], "clove rm")
+
+def _twig_create(ctx, pool, path, ref):
+    _run(ctx, pool, "git-twig", ["new", "--detach", path, ref], "git-twig new")
+
+def _twig_remove(ctx, pool, path):
+    _run(ctx, pool, "git", ["worktree", "remove", "--force", "--force", path], "git worktree remove")
+
+_BACKENDS = {
+    "clove": WorktreeBackend(
+        name = "clove",
+        create = _clove_create,
+        remove = _clove_remove,
+        ignored_paths = [".clove-env", ".fseventsd/", ".metadata_never_index"],
+    ),
+    "twig": WorktreeBackend(
+        name = "twig",
+        create = _twig_create,
+        remove = _twig_remove,
+    ),
+}
+
+def config(ctx):
+    ctx.features[WorktreePool].args.reuse_checkout = True
+    ctx.traits[Worktrees].checkout_backend = _BACKENDS[CHECKOUT_BACKEND]
+```
 
 ### A session under `claude remote-control`
 
